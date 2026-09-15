@@ -17,7 +17,33 @@ const CHARCOAL = "#3A2E2A";
 const MUTED = "#9C8B86";
 const SADBLUE = "#5CA9C9";
 const TAN = "#C9A66B";
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = atob(base64);
+  return Uint8Array.from([...rawData].map((c) => c.charCodeAt(0)));
+}
 
+async function subscribeToPush(userId) {
+  try {
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) return;
+    const reg = await navigator.serviceWorker.register("/sw.js");
+    const existing = await reg.pushManager.getSubscription();
+    const sub = existing || (await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(
+        "BDetBAfwjho4IqgMfs-8vbK0wwtKxLdOYBm8XqejDc5cvst7k4l4mz78PYv9-A1HgEQU7Ih_xMm5dIEV9oPC-T0"
+      ),
+    }));
+    const { endpoint, keys } = sub.toJSON();
+    await supabase.from("push_subscriptions").upsert(
+      { user_id: userId, endpoint, p256dh: keys.p256dh, auth: keys.auth },
+      { onConflict: "user_id" }
+    );
+  } catch (err) {
+    console.error("push subscribe failed:", err);
+  }
+}
 // ---- Connected-profile dark theme (sampled from the logo) ----
 const DARKBG = "#0F0A26";
 const DARKSURFACE = "#1A1440";
@@ -454,6 +480,7 @@ export default function HeartLeakPrototype() {
           return;
         }
         setAuthUserId(user.id);
+        subscribeToPush(user.id);
         return;
       }
 
@@ -852,128 +879,83 @@ export default function HeartLeakPrototype() {
     setToast("Note saved");
   }
 
-  async function sendFirstReply() {
-    if (!msgDraft.trim()) return;
-    const post = posts.find((item) => item.id === activePostId);
-    if (!authUserId || !post?.authorId) {
-      setToast("This sample post cannot receive a real reply.");
-      return;
-    }
-    if (post.authorId === authUserId) {
-      setToast("You cannot reply to your own post.");
-      return;
-    }
-    if (hasBannedWord(msgDraft)) { setToast("Please rephrase to keep DearStrangers kind."); return; }
+async function sendFirstReply() {
+  if (!msgDraft.trim()) return;
+  const post = posts.find((item) => item.id === activePostId);
+  if (!authUserId || !post?.authorId) {
+    setToast("This sample post cannot receive a real reply.");
+    return;
+  }
+  if (post.authorId === authUserId) {
+    setToast("You cannot reply to your own post.");
+    return;
+  }
+  if (hasBannedWord(msgDraft)) { setToast("Please rephrase to keep DearStrangers kind."); return; }
 
-    const { data: conversation, error: conversationError } = await supabase
-      .from("connections")
-      .insert({ requester_id: authUserId, recipient_id: post.authorId, post_id: post.id })
-      .select("id")
-      .single();
-    if (conversationError) {
+  let conversation;
+  const { data: newConversation, error: conversationError } = await supabase
+    .from("connections")
+    .insert({ requester_id: authUserId, recipient_id: post.authorId, post_id: post.id })
+    .select("id")
+    .single();
+
+  if (conversationError) {
+    if (conversationError.code === "23505") {
+      // Pair already has a connection (from an earlier post) — the unique
+      // index allows only one connection ever between two people. Reuse it.
+      const { data: existing, error: existingError } = await supabase
+        .from("connections")
+        .select("id, status")
+        .or(`and(requester_id.eq.${authUserId},recipient_id.eq.${post.authorId}),and(requester_id.eq.${post.authorId},recipient_id.eq.${authUserId})`)
+        .maybeSingle();
+      if (existingError || !existing) {
+        setToast("Couldn't start the conversation — please try again.");
+        return;
+      }
+      if (existing.status === "blocked") {
+        setToast("You can't message this person.");
+        return;
+      }
+      conversation = existing;
+    } else {
       console.error("Could not start conversation:", conversationError.message);
       setToast(`Couldn't start the conversation: ${conversationError.message}`);
       return;
     }
+  } else {
+    conversation = newConversation;
+  }
 
-    const { data: message, error: messageError } = await supabase
-      .from("messages")
-      .insert({ connection_id: conversation.id, sender_id: authUserId, body: msgDraft.trim() })
-      .select("id, body")
-      .single();
-    if (messageError) {
-      console.error("Could not send first reply:", messageError.message);
-      setToast(`Couldn't send the reply: ${messageError.message}`);
-      return;
+  const { data: message, error: messageError } = await supabase
+    .from("messages")
+    .insert({ connection_id: conversation.id, sender_id: authUserId, body: msgDraft.trim() })
+    .select("id, body")
+    .single();
+  if (messageError) {
+    console.error("Could not send first reply:", messageError.message);
+    setToast(`Couldn't send the reply: ${messageError.message}`);
+    return;
+  }
+
+  setThreads((prev) => {
+    const exists = prev.some((t) => t.id === conversation.id);
+    if (exists) {
+      return prev.map((t) => t.id === conversation.id
+        ? { ...t, messages: [...t.messages, { id: message.id, from: "you", text: message.body, seen: true }] }
+        : t);
     }
-
-    const newThread = {
+    return [...prev, {
       id: conversation.id, postId: post.id, otherUserId: post.authorId, otherUser: post.author, realName: post.author,
       friendStatus: "none", bio: "", vibeSummary: "", connectedAt: null, nickname: "", privateNote: "",
       messages: [{ id: message.id, from: "you", text: message.body, seen: true }],
-    };
-    setThreads((prev) => [...prev, newThread]);
-    setThreadOrigin("messages");
-    setActiveThreadId(conversation.id);
-    setMsgDraft("");
-    setToast("Sent — only they can read this");
-    setView("thread");
-  }
-
-  async function sendInThread() {
-    if (!msgDraft.trim() || !activeThread) return;
-    if (!authUserId) return;
-    if (hasBannedWord(msgDraft)) { setToast("Please rephrase to keep DearStrangers kind."); return; }
-
-    if (editingMsgId) {
-      const { error } = await supabase.from("messages")
-        .update({ body: msgDraft.trim(), edited_at: new Date().toISOString() })
-        .eq("id", editingMsgId)
-        .eq("sender_id", authUserId);
-      if (error) {
-        setToast(`Message couldn't be edited: ${error.message}`);
-        return;
-      }
-      setThreads((prev) => prev.map((thread) => thread.id === activeThread.id
-        ? { ...thread, messages: thread.messages.map((message) => message.id === editingMsgId ? { ...message, text: msgDraft.trim(), edited: true } : message) }
-        : thread));
-      setEditingMsgId(null);
-      setMsgDraft("");
-      setToast("Message edited");
-      return;
-    }
-
-    const { data, error } = await supabase.from("messages")
-      .insert({ connection_id: activeThread.id, sender_id: authUserId, body: msgDraft.trim() })
-      .select("id, body")
-      .single();
-    if (error) {
-      setToast(`Message couldn't be sent: ${error.message}`);
-      return;
-    }
-    setThreads((prev) => prev.map((thread) => thread.id === activeThread.id
-      ? { ...thread, messages: [...thread.messages, { id: data.id, from: "you", text: data.body, seen: true }] }
-      : thread));
-    setMsgDraft("");
-    setShowEmoji(false);
-  }
-
-  function startEditMessage(m) {
-    setEditingMsgId(m.id);
-    setMsgDraft(m.text);
-    setOpenMsgMenu(null);
-  }
-  function cancelEdit() {
-    setEditingMsgId(null);
-    setMsgDraft("");
-  }
-  async function deleteMessage(m) {
-    if (!m.seen) { setToast("You can delete this once they've seen it"); setOpenMsgMenu(null); return; }
-    if (!authUserId || !activeThread) return;
-    const { error } = await supabase.from("messages")
-      .update({ deleted_at: new Date().toISOString() })
-      .eq("id", m.id)
-      .eq("sender_id", authUserId);
-    if (error) {
-      setToast(`Message couldn't be deleted: ${error.message}`);
-      return;
-    }
-    setThreads((prev) => prev.map((thread) => thread.id === activeThread.id
-      ? { ...thread, messages: thread.messages.map((message) => message.id === m.id ? { ...message, deleted: true, text: "" } : message) }
-      : thread));
-    setOpenMsgMenu(null);
-    setToast("Message deleted");
-    return;
-    setThreads((prev) => prev.map((t) => t.id === activeThread.id
-      ? { ...t, messages: t.messages.map((x) => (x.id === m.id ? { ...x, deleted: true, text: "" } : x)) }
-      : t));
-    setOpenMsgMenu(null);
-    setToast("Message deleted");
-  }
-  function insertEmoji(e) {
-    setMsgDraft((prev) => prev + e);
-  }
-
+    }];
+  });
+  setThreadOrigin("messages");
+  setActiveThreadId(conversation.id);
+  setMsgDraft("");
+  setToast("Sent — only they can read this");
+  setView("thread");
+}
   // #4 — add friend is now a two-way request. Pressing it sends a request;
   // the 2nd (real-identity) profile only unlocks once the other side adds back.
   // The setTimeout below simulates that acceptance for the demo — replace with
