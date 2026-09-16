@@ -1067,7 +1067,17 @@ async function sendFirstReply() {
     .single();
 
   if (conversationError) {
-    if (conversationError.code === "23505") {
+    // FIX: `conversationError.code` isn't always a reliable "23505" string
+    // depending on how the driver surfaces the Postgres error, which is why
+    // the raw "duplicate key value violates unique constraint
+    // connections_unique_pair" message was leaking straight to the toast
+    // instead of being handled below. Fall back to matching the constraint
+    // name / "duplicate key" text in the message itself.
+    const isDuplicatePair =
+      conversationError.code === "23505" ||
+      /connections_unique_pair|duplicate key value/i.test(conversationError.message || "");
+
+    if (isDuplicatePair) {
       // Pair already has a connection (from an earlier post) — the unique
       // index allows only one connection ever between two people. Reuse it.
       const { data: existing, error: existingError } = await supabase
@@ -1115,7 +1125,6 @@ async function sendFirstReply() {
       id: conversation.id, postId: post.id, otherUserId: post.authorId, otherUser: post.author, realName: post.author,
       friendStatus: "none", bio: "", vibeSummary: "", connectedAt: null, nickname: "", privateNote: "",
       messages: [{ id: message.id, from: "you", text: message.body, seen: true }],
-<<<<<<< HEAD
     }];
   });
   setThreadOrigin("messages");
@@ -1124,101 +1133,6 @@ async function sendFirstReply() {
   setToast("Sent — only they can read this");
   setView("thread");
 }
-=======
-    };
-    setThreads((prev) => [...prev, newThread]);
-    setThreadOrigin("messages");
-    setActiveThreadId(conversation.id);
-    setMsgDraft("");
-    setToast("Sent — only they can read this");
-    setView("thread");
-  }
-
-  async function sendInThread() {
-    if (!msgDraft.trim() || !activeThread) return;
-    if (!authUserId) return;
-    if (hasBannedWord(msgDraft)) { setToast("Please rephrase to keep DearStrangers kind."); return; }
-
-    if (editingMsgId) {
-      const { error } = await supabase.from("messages")
-        .update({ body: msgDraft.trim(), edited_at: new Date().toISOString() })
-        .eq("id", editingMsgId)
-        .eq("sender_id", authUserId);
-      if (error) {
-        setToast(`Message couldn't be edited: ${error.message}`);
-        return;
-      }
-      setThreads((prev) => prev.map((thread) => thread.id === activeThread.id
-        ? { ...thread, messages: thread.messages.map((message) => message.id === editingMsgId ? { ...message, text: msgDraft.trim(), edited: true } : message) }
-        : thread));
-      setEditingMsgId(null);
-      setMsgDraft("");
-      setToast("Message edited");
-      return;
-    }
-
-    const { data, error } = await supabase.from("messages")
-      .insert({ connection_id: activeThread.id, sender_id: authUserId, body: msgDraft.trim() })
-      .select("id, body")
-      .single();
-    if (error) {
-      setToast(`Message couldn't be sent: ${error.message}`);
-      return;
-    }
-    setThreads((prev) => prev.map((thread) => thread.id === activeThread.id
-      ? { ...thread, messages: [...thread.messages, { id: data.id, from: "you", text: data.body, seen: true }] }
-      : thread));
-    setMsgDraft("");
-    setShowEmoji(false);
-  }
-
-  function startEditMessage(m) {
-    setEditingMsgId(m.id);
-    setMsgDraft(m.text);
-    setOpenMsgMenu(null);
-  }
-  function cancelEdit() {
-    setEditingMsgId(null);
-    setMsgDraft("");
-  }
-  async function deleteMessage(m) {
-    if (!m.seen) { setToast("You can delete this once they've seen it"); setOpenMsgMenu(null); return; }
-    if (!authUserId || !activeThread) return;
-    const { error } = await supabase.from("messages")
-      .update({ deleted_at: new Date().toISOString() })
-      .eq("id", m.id)
-      .eq("sender_id", authUserId);
-    if (error) {
-      setToast(`Message couldn't be deleted: ${error.message}`);
-      return;
-    }
-    const threadIdAtDelete = activeThread.id;
-    setThreads((prev) => prev.map((thread) => thread.id === threadIdAtDelete
-      ? { ...thread, messages: thread.messages.map((message) => message.id === m.id ? { ...message, deleted: true, text: "" } : message) }
-      : thread));
-    setOpenMsgMenu(null);
-    setToast("Message deleted");
-    setUndoAction({
-      label: "Undo",
-      run: async () => {
-        const { error: undoError } = await supabase.from("messages")
-          .update({ deleted_at: null })
-          .eq("id", m.id)
-          .eq("sender_id", authUserId);
-        if (undoError) { setToast(`Couldn't undo: ${undoError.message}`); return; }
-        setThreads((prev) => prev.map((thread) => thread.id === threadIdAtDelete
-          ? { ...thread, messages: thread.messages.map((message) => message.id === m.id ? { ...message, deleted: false, text: m.text } : message) }
-          : thread));
-        setToast("Message restored");
-        setUndoAction(null);
-      },
-    });
-  }
-  function insertEmoji(e) {
-    setMsgDraft((prev) => prev + e);
-  }
-
->>>>>>> ff8a66a382e2bb549e4b2278eb72131ea1b70d71
   // #4 — add friend is now a two-way request. Pressing it sends a request;
   // the 2nd (real-identity) profile only unlocks once the other side adds back.
   // The setTimeout below simulates that acceptance for the demo — replace with
