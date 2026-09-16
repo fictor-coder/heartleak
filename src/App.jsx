@@ -1133,6 +1133,63 @@ async function sendFirstReply() {
   setToast("Sent — only they can read this");
   setView("thread");
 }
+async function sendInThread() {
+  if (!msgDraft.trim() || !activeThread || !authUserId) return;
+  if (hasBannedWord(msgDraft)) { setToast("Please rephrase to keep DearStrangers kind."); return; }
+
+  if (editingMsgId) {
+    const newText = msgDraft.trim();
+    const { error } = await supabase.from("messages")
+      .update({ body: newText, edited_at: new Date().toISOString() })
+      .eq("id", editingMsgId);
+    if (error) { setToast(`Couldn't save your edit: ${error.message}`); return; }
+    setThreads((prev) => prev.map((t) => t.id === activeThread.id
+      ? { ...t, messages: t.messages.map((m) => m.id === editingMsgId ? { ...m, text: newText, edited: true } : m) }
+      : t));
+    setEditingMsgId(null);
+    setMsgDraft("");
+    return;
+  }
+
+  const text = msgDraft.trim();
+  setMsgDraft("");
+  const { data: message, error } = await supabase.from("messages")
+    .insert({ connection_id: activeThread.id, sender_id: authUserId, body: text })
+    .select("id, body")
+    .single();
+  if (error) {
+    console.error("Could not send message:", error.message);
+    setToast(`Couldn't send: ${error.message}`);
+    setMsgDraft(text);
+    return;
+  }
+  setThreads((prev) => prev.map((t) => t.id === activeThread.id
+    ? { ...t, messages: [...t.messages, { id: message.id, from: "you", text: message.body, seen: false }] }
+    : t));
+}
+
+function startEditMessage(m) {
+  setEditingMsgId(m.id);
+  setMsgDraft(m.text);
+  setOpenMsgMenu(null);
+}
+
+function cancelEdit() {
+  setEditingMsgId(null);
+  setMsgDraft("");
+}
+
+async function deleteMessage(m) {
+  if (!m.seen) return;
+  const { error } = await supabase.from("messages")
+    .update({ deleted_at: new Date().toISOString() })
+    .eq("id", m.id);
+  if (error) { setToast(`Couldn't delete: ${error.message}`); return; }
+  setThreads((prev) => prev.map((t) => t.id === activeThread.id
+    ? { ...t, messages: t.messages.map((msg) => msg.id === m.id ? { ...msg, deleted: true, text: "" } : msg) }
+    : t));
+  setOpenMsgMenu(null);
+}
   // #4 — add friend is now a two-way request. Pressing it sends a request;
   // the 2nd (real-identity) profile only unlocks once the other side adds back.
   // The setTimeout below simulates that acceptance for the demo — replace with
