@@ -661,6 +661,25 @@ export default function HeartLeakPrototype() {
         return;
       }
 
+      // A person you're mutually connected with should read as someone you
+      // know, not a new stranger. connected_profiles RLS only ever returns
+      // rows for people you're actually connected with (same pattern used
+      // for the Messages tab below), so this query is naturally scoped —
+      // no need to separately check connection status here.
+      const otherAuthorIds = [...new Set(data.map((post) => post.author_id).filter((id) => id !== authUserId))];
+      let connectedUsernames = new Map();
+      if (otherAuthorIds.length > 0) {
+        const { data: connectedAuthorData, error: connectedAuthorError } = await supabase
+          .from("connected_profiles")
+          .select("id, username")
+          .in("id", otherAuthorIds);
+        if (connectedAuthorError) {
+          console.error("Could not load connected author profiles:", connectedAuthorError.message);
+        } else {
+          connectedUsernames = new Map((connectedAuthorData || []).map((p) => [p.id, p.username]));
+        }
+      }
+
       const now = Date.now();
       const savedPosts = data
         // A post is only meant to stay visible for its chosen duration.
@@ -674,10 +693,11 @@ export default function HeartLeakPrototype() {
             const hoursTotal = Math.round((new Date(post.expires_at) - new Date(post.created_at)) / 3600000);
             duration = hoursTotal <= 2 ? "2h" : hoursTotal <= 4 ? "4h" : "12h";
           }
+          const connectedUsername = connectedUsernames.get(post.author_id);
           return {
             id: post.id,
             authorId: post.author_id,
-            author: post.author_id === authUserId ? "you" : anonymousHandleFor(post.author_id),
+            author: post.author_id === authUserId ? "you" : (connectedUsername || anonymousHandleFor(post.author_id)),
             mood: post.mood,
             text: post.body,
             time: new Date(post.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }),
@@ -686,6 +706,7 @@ export default function HeartLeakPrototype() {
             isPermanent: post.is_pinned,
             expiresAt: post.expires_at,
             authorKeywords: post.profiles?.keywords || [],
+            isConnected: Boolean(connectedUsername),
           };
         });
       // Demo/sample posts are prototype filler only. Once real posts are loaded,
@@ -1929,7 +1950,11 @@ async function deleteMessage(m) {
               .sort((a, b) => {
                 const pinnedDiff = (b.isPermanent ? 1 : 0) - (a.isPermanent ? 1 : 0);
                 if (pinnedDiff) return pinnedDiff;
-                // Among non-pinned posts, a shared keyword bumps a stranger's
+                // A post from someone you're already connected with outranks
+                // one from a stranger, so it doesn't read as a new person.
+                const connectedDiff = (b.isConnected ? 1 : 0) - (a.isConnected ? 1 : 0);
+                if (connectedDiff) return connectedDiff;
+                // Among the rest, a shared keyword bumps a stranger's
                 // post up; ties keep the original recency order (stable sort).
                 const aMatch = matchedKeywordsFor(a).length > 0 ? 1 : 0;
                 const bMatch = matchedKeywordsFor(b).length > 0 ? 1 : 0;
